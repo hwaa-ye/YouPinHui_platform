@@ -5,13 +5,15 @@ spring:
     name: hmdp
   datasource:
     driver-class-name: com.mysql.jdbc.Driver
-    url: jdbc:mysql://127.0.0.1:3306/hmdp?useSSL=false&serverTimezone=UTC
-    username: root
-    password: 123
+    url: ${HMDP_DB_URL:jdbc:mysql://127.0.0.1:13306/hmdp?useSSL=false&serverTimezone=UTC&characterEncoding=UTF-8}
+    username: ${HMDP_DB_USERNAME:root}
+    password: ${HMDP_DB_PASSWORD:123}
   redis:
-    host: 192.168.150.101
-    port: 6379
-    password: 123321
+    host: ${HMDP_REDIS_HOST:127.0.0.1}
+    port: ${HMDP_REDIS_PORT:6379}
+    password: ${HMDP_REDIS_PASSWORD:}
+    database: ${HMDP_REDIS_DATABASE:0}
+    timeout: 3s
     lettuce:
       pool:
         max-active: 10
@@ -27,3 +29,7 @@ logging:
     com.hmdp: debug
   pattern:
     dateformat: mm:ss.SSS
+hmdp:
+  upload-dir: ${HMDP_UPLOAD_DIR:${user.dir}/nginx-1.18.0/html/hmdp/imgs}
+  seckill:
+    consumer-enabled: ${HMDP_SECKILL_CONSUMER_ENABLED:true}

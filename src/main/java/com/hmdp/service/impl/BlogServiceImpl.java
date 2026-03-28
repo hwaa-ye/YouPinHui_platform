@@ -4,6 +4,8 @@ import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.util.StrUtil;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.hmdp.dto.Result;
 import com.hmdp.dto.ScrollResult;
 import com.hmdp.dto.UserDTO;
@@ -23,8 +25,11 @@ import org.springframework.stereotype.Service;
 import javax.annotation.Resource;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static com.hmdp.utils.RedisConstants.BLOG_LIKED_KEY;
@@ -40,6 +45,11 @@ import static com.hmdp.utils.RedisConstants.FEED_KEY;
  */
 @Service
 public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IBlogService {
+
+    private final Cache<Long, UserDTO> userCache = Caffeine.newBuilder()
+            .expireAfterWrite(30, TimeUnit.SECONDS)
+            .maximumSize(20_000)
+            .build();
 
     @Resource
     private IUserService userService;
@@ -58,9 +68,9 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
                 .page(new Page<>(current, SystemConstants.MAX_PAGE_SIZE));
         // 获取当前页数据
         List<Blog> records = page.getRecords();
-        // 查询用户
+        Map<Long, UserDTO> userMap = queryUserDTOMap(records);
         records.forEach(blog -> {
-            this.queryBlogUser(blog);
+            fillBlogUser(blog, userMap);
             this.isBlogLiked(blog);
         });
         return Result.ok(records);
@@ -74,7 +84,11 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
             return Result.fail("笔记不存在！");
         }
         // 2.查询blog有关的用户
-        queryBlogUser(blog);
+        UserDTO userDTO = queryUserDTO(blog.getUserId());
+        if (userDTO != null) {
+            blog.setName(userDTO.getNickName());
+            blog.setIcon(userDTO.getIcon());
+        }
         // 3.查询blog是否被点赞
         isBlogLiked(blog);
         return Result.ok(blog);
@@ -89,7 +103,7 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         }
         Long userId = user.getId();
         // 2.判断当前登录用户是否已经点赞
-        String key = "blog:liked:" + blog.getId();
+        String key = BLOG_LIKED_KEY + blog.getId();
         Double score = stringRedisTemplate.opsForZSet().score(key, userId.toString());
         blog.setIsLike(score != null);
     }
@@ -131,13 +145,7 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         }
         // 2.解析出其中的用户id
         List<Long> ids = top5.stream().map(Long::valueOf).collect(Collectors.toList());
-        String idStr = StrUtil.join(",", ids);
-        // 3.根据用户id查询用户 WHERE id IN ( 5 , 1 ) ORDER BY FIELD(id, 5, 1)
-        List<UserDTO> userDTOS = userService.query()
-                .in("id", ids).last("ORDER BY FIELD(id," + idStr + ")").list()
-                .stream()
-                .map(user -> BeanUtil.copyProperties(user, UserDTO.class))
-                .collect(Collectors.toList());
+        List<UserDTO> userDTOS = queryUserDTOList(ids);
         // 4.返回
         return Result.ok(userDTOS);
     }
@@ -199,9 +207,10 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         String idStr = StrUtil.join(",", ids);
         List<Blog> blogs = query().in("id", ids).last("ORDER BY FIELD(id," + idStr + ")").list();
 
+        Map<Long, UserDTO> userMap = queryUserDTOMap(blogs);
         for (Blog blog : blogs) {
             // 5.1.查询blog有关的用户
-            queryBlogUser(blog);
+            fillBlogUser(blog, userMap);
             // 5.2.查询blog是否被点赞
             isBlogLiked(blog);
         }
@@ -215,10 +224,93 @@ public class BlogServiceImpl extends ServiceImpl<BlogMapper, Blog> implements IB
         return Result.ok(r);
     }
 
-    private void queryBlogUser(Blog blog) {
-        Long userId = blog.getUserId();
+    private void fillBlogUser(Blog blog, Map<Long, UserDTO> userMap) {
+        UserDTO userDTO = userMap.get(blog.getUserId());
+        if (userDTO == null) {
+            return;
+        }
+        blog.setName(userDTO.getNickName());
+        blog.setIcon(userDTO.getIcon());
+    }
+
+    private UserDTO queryUserDTO(Long userId) {
+        UserDTO cached = userCache.getIfPresent(userId);
+        if (cached != null) {
+            return cached;
+        }
         User user = userService.getById(userId);
-        blog.setName(user.getNickName());
-        blog.setIcon(user.getIcon());
+        if (user == null) {
+            return null;
+        }
+        UserDTO userDTO = BeanUtil.copyProperties(user, UserDTO.class);
+        userCache.put(userId, userDTO);
+        return userDTO;
+    }
+
+    private Map<Long, UserDTO> queryUserDTOMap(List<Blog> blogs) {
+        if (blogs == null || blogs.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Set<Long> userIds = blogs.stream().map(Blog::getUserId).collect(Collectors.toSet());
+        Map<Long, UserDTO> result = new HashMap<>(userIds.size());
+        List<Long> missIds = new ArrayList<>(userIds.size());
+        for (Long userId : userIds) {
+            UserDTO cached = userCache.getIfPresent(userId);
+            if (cached != null) {
+                result.put(userId, cached);
+            } else {
+                missIds.add(userId);
+            }
+        }
+        if (!missIds.isEmpty()) {
+            List<User> users = userService.listByIds(missIds);
+            for (User user : users) {
+                if (user == null) {
+                    continue;
+                }
+                UserDTO userDTO = BeanUtil.copyProperties(user, UserDTO.class);
+                result.put(user.getId(), userDTO);
+                userCache.put(user.getId(), userDTO);
+            }
+        }
+        return result;
+    }
+
+    private List<UserDTO> queryUserDTOList(List<Long> ids) {
+        List<UserDTO> result = new ArrayList<>(ids.size());
+        List<Long> missIds = new ArrayList<>(ids.size());
+        for (Long id : ids) {
+            UserDTO cached = userCache.getIfPresent(id);
+            if (cached != null) {
+                result.add(cached);
+            } else {
+                missIds.add(id);
+            }
+        }
+        if (missIds.isEmpty()) {
+            return result;
+        }
+        String idStr = StrUtil.join(",", missIds);
+        List<UserDTO> loaded = userService.query()
+                .in("id", missIds).last("ORDER BY FIELD(id," + idStr + ")").list()
+                .stream()
+                .map(user -> BeanUtil.copyProperties(user, UserDTO.class))
+                .collect(Collectors.toList());
+        for (UserDTO userDTO : loaded) {
+            if (userDTO == null || userDTO.getId() == null) {
+                continue;
+            }
+            userCache.put(userDTO.getId(), userDTO);
+        }
+        Map<Long, UserDTO> loadedMap = loaded.stream()
+                .filter(u -> u != null && u.getId() != null)
+                .collect(Collectors.toMap(UserDTO::getId, u -> u));
+        for (Long id : missIds) {
+            UserDTO userDTO = loadedMap.get(id);
+            if (userDTO != null) {
+                result.add(userDTO);
+            }
+        }
+        return result;
     }
 }

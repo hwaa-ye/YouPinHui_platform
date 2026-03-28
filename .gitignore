@@ -31,3 +31,12 @@ build/
 
 ### VS Code ###
 .vscode/
+
+data/
+.env
+.DS_Store
+jmeter.log
+nginx-1.18.0/logs/
+benchmark/tokens.csv
+benchmark/tokens-detail.csv
+benchmark/*.jtl
